@@ -92,10 +92,25 @@ app.use(session({
 }));
 
 // ── ADMIN AUTH ─────────────────────────────────────────────
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'callback-admin-2024';
+// Use a new, explicitly provisioned credential; never use the legacy setting.
+const adminPassword = process.env.ZENFLO_ADMIN_PASSWORD;
+const adminSessionMarker = typeof adminPassword === 'string' && adminPassword.trim().length >= 24
+  ? require('crypto').createHmac('sha256', adminPassword).update('zenflo:admin-session:v1').digest('hex')
+  : null;
+
+function adminAuthorized(req) {
+  return adminSessionMarker !== null && req.session.adminAuthorization === adminSessionMarker;
+}
+
+function validAdminPassword(password) {
+  if (adminSessionMarker === null || typeof password !== 'string') return false;
+  const { createHash, timingSafeEqual } = require('crypto');
+  const digest = value => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(password), digest(adminPassword));
+}
 
 function requireAdmin(req, res, next) {
-  if (!req.session.isAdmin) return res.status(401).json({ error: 'Not authorized' });
+  if (!adminAuthorized(req)) return res.status(401).json({ error: 'Not authorized' });
   next();
 }
 
@@ -105,8 +120,12 @@ app.get('/admin/login', (req, res) => {
 
 app.post('/admin/login', (req, res) => {
   const { password } = req.body;
-  if (password === ADMIN_PASSWORD) {
-    req.session.isAdmin = true;
+  if (adminSessionMarker === null) {
+    return res.status(503).json({ error: 'Admin sign-in is unavailable.' });
+  }
+  if (validAdminPassword(password)) {
+    delete req.session.isAdmin;
+    req.session.adminAuthorization = adminSessionMarker;
     res.json({ success: true });
   } else {
     res.status(401).json({ error: 'Invalid password.' });
@@ -114,12 +133,13 @@ app.post('/admin/login', (req, res) => {
 });
 
 app.get('/admin/logout', (req, res) => {
-  req.session.isAdmin = false;
+  delete req.session.isAdmin;
+  delete req.session.adminAuthorization;
   res.redirect('/admin/login');
 });
 
 app.get('/admin/dashboard', (req, res) => {
-  if (!req.session.isAdmin) return res.redirect('/admin/login');
+  if (!adminAuthorized(req)) return res.redirect('/admin/login');
   res.sendFile(path.join(__dirname, 'public', 'admin-dashboard.html'));
 });
 
@@ -149,15 +169,6 @@ app.get('/admin/data', requireAdmin, async (req, res) => {
     res.status(500).json({ error: 'Failed to load admin data' });
   }
 });
-app.post('/admin/recover', (req, res) => {
-  const { recoveryKey } = req.body;
-  if (recoveryKey && recoveryKey === process.env.ADMIN_RECOVERY_KEY) {
-    res.json({ success: true, password: ADMIN_PASSWORD });
-  } else {
-    res.status(401).json({ error: 'Invalid recovery key' });
-  }
-});
-
 app.delete('/admin/users/:id', requireAdmin, async (req, res) => {
   try {
     await pool.query('DELETE FROM users WHERE id=$1', [req.params.id]);
